@@ -9,6 +9,9 @@ REST API：
   POST /api/snapshots/<id>/pause|resume
   GET  /api/snapshots/<id>     查询单个作业
   GET  /download               下载当前完整快照 tar.gz
+  GET  /api/recordings          已完成的录音列表（带现用卷/快照副本可用性）
+  GET  /api/recordings/<position>/download
+                               单条录音下载（现用卷优先，失败才回退快照包）
 """
 
 from __future__ import annotations
@@ -20,9 +23,11 @@ import struct
 import time
 import wave
 import zlib
+from urllib.parse import quote
 
-from flask import Flask, jsonify, request, send_file, send_from_directory
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory
 
+from . import retrieval
 from .snapshot import SnapshotManager
 from .storage import INDEX_RECORD_SIZE, VolumeStorage
 
@@ -187,6 +192,37 @@ def api_download():
         as_attachment=True,
         download_name=f"snapshot-{cur['job_id']}.tar.gz",
     )
+
+
+# ---------- 单条录音取件 ----------
+
+
+@app.get("/api/recordings")
+def api_recordings():
+    try:
+        return jsonify(retrieval.list_recordings(storage, manager))
+    except retrieval.RetrievalError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.get("/api/recordings/<int:position>/download")
+def api_download_recording(position: int):
+    try:
+        prepared = retrieval.prepare_download(storage, manager, position)
+    except retrieval.RetrievalError as exc:
+        return jsonify({"error": exc.message, "position": position}), exc.status
+    name = f"rec-{prepared.rec.rec_id}-{position}.wav"
+    headers = {
+        "Content-Type": "audio/wav",
+        "Content-Length": str(prepared.length),
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}",
+        "X-Recording-Source": prepared.source,
+        "X-Recording-Snapshot": prepared.snapshot_id or "",
+        "X-Recording-Position": str(position),
+        "X-Recording-Crc32": f"{prepared.crc32:08x}",
+        "Cache-Control": "no-store",
+    }
+    return Response(prepared.iter_bytes(), headers=headers)
 
 
 @app.post("/api/test/reset")

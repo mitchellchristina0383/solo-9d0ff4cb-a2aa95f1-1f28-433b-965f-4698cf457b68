@@ -122,6 +122,42 @@ class VolumeStorage:
                 f.seek(offset)
                 return f.read(length)
 
+    def read_record_at(self, position: int) -> tuple[IndexRecord, bytes]:
+        """按索引序号读取一条完整记录及其原始 64 字节。
+
+        不持有写锁：index.vol 只追加，已写入的记录字节不会变化，取件期间
+        仍可继续 begin/finish 新录音。读取到的尾部不完整记录直接报错。
+        """
+        if position < 0:
+            raise IndexError("索引序号不能为负")
+        with open(self.index_path, "rb") as f:
+            f.seek(position * INDEX_RECORD_SIZE)
+            raw = f.read(INDEX_RECORD_SIZE)
+        if len(raw) == 0:
+            raise IndexError(f"索引序号 {position} 不存在")
+        if len(raw) != INDEX_RECORD_SIZE:
+            raise ValueError(f"索引序号 {position} 的记录不完整")
+        return IndexRecord.unpack(raw), raw
+
+    def read_complete_records(self) -> tuple[list[tuple[IndexRecord, bytes]], int]:
+        """读取全部完整索引记录，允许文件尾部有一条正在追加的半条记录。
+
+        返回 ([(记录, 原始64字节)], 尾部不完整字节数)。保留原始字节是为了让
+        取件按“索引记录完全相同”逐字节比较。不阻塞并发写入。
+        """
+        with open(self.index_path, "rb") as f:
+            blob = f.read()
+        count = len(blob) // INDEX_RECORD_SIZE
+        records = []
+        for i in range(count):
+            raw = blob[i * INDEX_RECORD_SIZE : (i + 1) * INDEX_RECORD_SIZE]
+            records.append((IndexRecord.unpack(raw), raw))
+        return records, len(blob) - count * INDEX_RECORD_SIZE
+
+    def audio_file_size(self) -> int:
+        """不取锁读取 audio.vol 当前长度（只读探测）。"""
+        return os.path.getsize(self.audio_path)
+
     def pending_ids(self) -> list[str]:
         with self._lock:
             return sorted(self._pending.keys())

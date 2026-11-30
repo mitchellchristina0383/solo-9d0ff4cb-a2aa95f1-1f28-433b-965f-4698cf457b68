@@ -45,6 +45,10 @@
   .toast { position:fixed; right:20px; bottom:20px; background:#334155; padding:10px 16px;
            border-radius:8px; opacity:0; transition:opacity .3s; pointer-events:none; max-width:60%; }
   .toast.show { opacity:1; }
+  .src-live { color:var(--ok); }
+  .src-snap { color:var(--info); }
+  #dlResult { margin:10px 0 0; min-height:20px; }
+  #dlResult.err { color:var(--err); }
 </style>
 </head>
 <body>
@@ -82,6 +86,19 @@
   </section>
 
   <section class="card" style="grid-column:1/-1">
+    <h2>单条录音下载（选择 index.vol 中一条已完成录音；同编号可按序号分开选）</h2>
+    <p class="muted" id="dlSnapshotInfo">取件回退快照包：加载中…</p>
+    <div style="max-height:360px;overflow:auto">
+      <table>
+        <thead><tr><th>序号</th><th>rec_id</th><th>长度</th><th>CRC32</th>
+          <th>音频来源</th><th>操作</th></tr></thead>
+        <tbody id="recs"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div id="dlResult" class="muted"></div>
+  </section>
+
+  <section class="card" style="grid-column:1/-1">
     <h2>快照作业（可暂停 / 恢复；暂停期间新录音照常写完，只进后续快照）</h2>
     <table>
       <thead><tr><th>作业</th><th>状态</th><th>第1卷 audio</th><th>第2卷 index</th>
@@ -95,6 +112,8 @@
 <script>
 const $ = (id) => document.getElementById(id);
 let lastState = null;
+// 最近一次实际取件来源（以服务端交付响应头为准），刷新列表时保留展示
+const actualSources = {};
 
 function toast(msg) {
   const t = $("toast"); t.textContent = msg; t.classList.add("show");
@@ -143,6 +162,164 @@ async function setPause(id, paused) {
   } catch(e) { toast("失败: " + e.message); }
 }
 
+function sourceOf(r) {
+  if (r.live_available) return {cls:"src-live", text:"现用卷（待下载时校验）"};
+  if (r.snapshot_available) return {cls:"src-snap", text:"快照包（待下载时校验）"};
+  const why = [r.live_reason, r.snapshot_reason].filter(Boolean).join("；");
+  return {cls:"", text:"两处均不可用", plain: why || "无可用音频"};
+}
+
+function buildSource(src) {
+  const wrap = document.createElement("span");
+  if (src.cls) {
+    wrap.textContent = src.text;
+  } else {
+    const bad = document.createElement("span");
+    bad.style.color = "var(--err)";
+    bad.textContent = src.text;
+    wrap.appendChild(bad);
+  }
+  if (src.plain) {
+    const why = document.createElement("div");
+    why.className = "muted";
+    why.style.fontSize = "12px";
+    why.textContent = src.plain;
+    wrap.appendChild(why);
+  }
+  return wrap;
+}
+
+function setRowSource(position, cls, text, plain) {
+  actualSources[position] = {cls, text, plain};
+  const el = document.getElementById(`src-${position}`);
+  if (!el) return;
+  el.className = cls;
+  el.textContent = "";
+  el.appendChild(buildSource({cls, text, plain}));
+}
+
+function renderRecordings(d) {
+  const s = d.snapshot;
+  $("dlSnapshotInfo").textContent = s
+    ? `取件回退快照包：${s.job_id}（索引 ${s.index_records ?? "?"} 条 / 音频 ${s.audio_bytes != null ? fmt(s.audio_bytes) : "?"} 字节）`
+    : "取件回退快照包：当前没有可下载的快照包";
+  if (s && !s.usable) {
+    const warn = document.createElement("span");
+    warn.style.color = "var(--err)";
+    warn.textContent = ` 不可用：${s.reason}`;
+    $("dlSnapshotInfo").appendChild(warn);
+  }
+
+  const body = $("recs");
+  body.textContent = "";
+  const list = d.recordings || [];
+  if (!list.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6; td.className = "muted";
+    td.textContent = "index.vol 中还没有已完成的录音";
+    tr.appendChild(td); body.appendChild(tr);
+    return;
+  }
+  for (const r of list) {
+    const tr = document.createElement("tr");
+    const src = actualSources[r.position] || sourceOf(r);
+    tr.title = [r.live_reason && "现用卷：" + r.live_reason,
+                r.snapshot_reason && "快照：" + r.snapshot_reason]
+               .filter(Boolean).join("；");
+    const cells = [`#${r.position}`, r.rec_id, `${fmt(r.length)} B`,
+                   r.crc32.toString(16).padStart(8, "0")];
+    for (const text of cells) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      tr.appendChild(td);
+    }
+    const srcTd = document.createElement("td");
+    srcTd.id = `src-${r.position}`;
+    srcTd.className = src.cls;
+    srcTd.appendChild(buildSource(src));
+    tr.appendChild(srcTd);
+    const btnTd = document.createElement("td");
+    const btn = document.createElement("button");
+    btn.textContent = "下载";
+    btn.addEventListener("click", () => downloadRec(r.position, r.rec_id));
+    btnTd.appendChild(btn);
+    tr.appendChild(btnTd);
+    body.appendChild(tr);
+  }
+}
+
+function showDlResult(ok, html) {
+  const el = $("dlResult");
+  el.className = ok ? "muted" : "err";
+  el.innerHTML = html;
+}
+
+async function downloadRec(position, recId) {
+  const tag = `#${position}${recId ? " (" + recId + ")" : ""}`;
+  showDlResult(true, `${tag} 正在校验并取件…`);
+  try {
+    const r = await fetch(`/api/recordings/${position}/download`, {cache:"no-store"});
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      const msg = d.error || r.statusText;
+      showDlResult(false, `${tag} 下载失败：${msg}`);
+      setRowSource(position, "", "两处均不可用", msg);
+      refreshRecordings();
+      return;
+    }
+    const blob = await r.blob();
+    const expect = Number(r.headers.get("Content-Length"));
+    if (Number.isFinite(expect) && expect !== blob.size) {
+      showDlResult(false,
+        `${tag} 下载失败：传输不完整（应 ${fmt(expect)} 字节，实收 ${fmt(blob.size)} 字节）`);
+      return;
+    }
+    const src = r.headers.get("X-Recording-Source");
+    const snapId = r.headers.get("X-Recording-Snapshot");
+    const name = `rec-${position}${recId ? "-" + recId : ""}.wav`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    const srcLabel = src === "live" ? "现用音频卷" : `快照包 ${snapId || "?"}`;
+    setRowSource(position, src === "live" ? "src-live" : "src-snap",
+                 src === "live" ? "现用卷" : `快照包 ${snapId}`);
+    showDlResult(true,
+      `${tag} 已下载 ${name}（${fmt(blob.size)} 字节，CRC32 ${r.headers.get("X-Recording-Crc32")}），取自 ${srcLabel}`);
+  } catch(e) {
+    showDlResult(false, `${tag} 下载失败：${e.message}`);
+  }
+}
+
+async function refreshRecordings() {
+  try {
+    const d = await api("/api/recordings");
+    // 服务端判定“两处均不可用”时以服务端为准，清掉旧的实测来源
+    for (const r of d.recordings || []) {
+      const live = r.live_available || r.snapshot_available;
+      if (!live) delete actualSources[r.position];
+      const cached = actualSources[r.position];
+      if (cached && live) {
+        const bad = (cached.cls === "src-live" && !r.live_available)
+                 || (cached.cls === "src-snap" && !r.snapshot_available);
+        if (bad) delete actualSources[r.position];
+      }
+    }
+    renderRecordings(d);
+  } catch(e) {
+    // 列表取不到时仍保留旧画面，只在首次加载失败时提示
+    if (!$("recs").querySelector("button")) {
+      $("recs").innerHTML = "";
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6; td.className = "muted";
+      td.textContent = "录音列表加载失败：" + e.message;
+      tr.appendChild(td); $("recs").appendChild(tr);
+    }
+  }
+}
+
 function render(s) {
   const v = s.volumes, rp = s.recovery_point;
   $("volumes").innerHTML = `<pre>audio.vol : ${fmt(v.audio_size)} 字节  (${v.audio_path})
@@ -182,11 +359,25 @@ index.vol : ${fmt(v.index_size)} 字节 = ${v.index_count} 条 × ${v.index_reco
 }
 
 async function refresh() {
-  try { lastState = await api("/api/state"); render(lastState); }
-  catch(e) { /* 网络抖动时保留旧画面 */ }
+  await refreshAll();
 }
-refresh();
-setInterval(() => { if ($("auto").checked) refresh(); }, 2000);
+async function refreshAll() {
+  try {
+    lastState = await api("/api/state");
+    render(lastState);
+  } catch(e) { /* 网络抖动时保留旧画面 */ }
+  await refreshRecordings();
+}
+refreshAll();
+setInterval(() => {
+  if (!$("auto").checked) return;
+  // 录音表单独刷新，避免打断正在进行的取件提示
+  refreshRecordings();
+}, 2000);
+setInterval(() => {
+  if (!$("auto").checked) return;
+  api("/api/state").then(s => { lastState = s; render(s); }).catch(() => {});
+}, 4000);
 </script>
 </body>
 </html>
